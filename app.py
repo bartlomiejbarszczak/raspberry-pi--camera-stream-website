@@ -1,24 +1,34 @@
 #!/usr/bin/env python3
 """
-System obsługi dwóch kamer (termowizyjna + cyfrowa) z sterowaniem przez Flask
-Z PODSTAWOWĄ AUTENTYKACJĄ (login/hasło)
+System 2 kamer: CSI (Picamera2) + USB Grabber (OpenCV)
+Sterowanie serwami przez servo_daemon (Unix Socket)
 """
 
-from flask import Flask, Response, render_template, request, jsonify
+from flask import Flask, Response, render_template, jsonify, request
 from flask_httpauth import HTTPBasicAuth
 from werkzeug.security import generate_password_hash, check_password_hash
+from picamera2 import Picamera2
+from picamera2.encoders import JpegEncoder
+from picamera2.outputs import FileOutput
 import cv2
+import io
 import threading
 import time
+import socket
+import numpy as np
 
 app = Flask(__name__)
 auth = HTTPBasicAuth()
 
-# ============= KONFIGURACJA UŻYTKOWNIKÓW =============
-# ZMIEŃ LOGIN I HASŁO TUTAJ!
+# ─────────────────────────────────────────────
+#  Konfiguracja
+# ─────────────────────────────────────────────
+
+SOCKET_PATH     = "/tmp/servo.sock"
+GRABBER_CAMERA_ID = 1   # sprawdź: v4l2-ctl --list-devices
+
 users = {
-    "admin": generate_password_hash("admin123"),  # Login: admin, Hasło: admin123
-    "user": generate_password_hash("password")     # Login: user, Hasło: password
+    "admin": generate_password_hash("admin123"),
 }
 
 @auth.verify_password
@@ -27,284 +37,205 @@ def verify_password(username, password):
         return username
     return None
 
-# Konfiguracja kamer
-CAMERA_THERMAL_ID = 0  # ID kamery termowizyjnej
-CAMERA_DIGITAL_ID = 0  # ID kamery cyfrowej
+# ─────────────────────────────────────────────
+#  Komunikacja z servo_daemon
+# ─────────────────────────────────────────────
 
-# Globalne obiekty kamer
-cameras = {
-    'thermal': None,
-    'digital': None
-}
-
-# Lock dla bezpiecznego dostępu do kamer
-camera_locks = {
-    'thermal': threading.Lock(),
-    'digital': threading.Lock()
-}
-
-# Pozycje kamer (kąty w stopniach)
-camera_positions = {
-    'thermal': 90,  # Pozycja środkowa
-    'digital': 90
-}
-
-
-class CameraStream:
-    """Klasa do obsługi streamu z kamery"""
-    
-    def __init__(self, camera_id, name):
-        self.camera_id = camera_id
-        self.name = name
-        self.camera = None
-        self.is_running = False
-        
-    def initialize(self):
-        """Inicjalizacja kamery"""
-        try:
-            self.camera = cv2.VideoCapture(self.camera_id)
-            # Ustawienia kamery
-            self.camera.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-            self.camera.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-            self.camera.set(cv2.CAP_PROP_FPS, 30)
-            self.is_running = True
-            print(f"[OK] Kamera {self.name} zainicjalizowana (ID: {self.camera_id})")
-            return True
-        except Exception as e:
-            print(f"[ERROR] Nie można zainicjalizować kamery {self.name}: {e}")
-            return False
-    
-    def get_frame(self):
-        """Pobiera pojedynczą klatkę z kamery"""
-        if not self.camera or not self.is_running:
-            return None
-        
-        success, frame = self.camera.read()
-        if not success:
-            return None
-        
-        # Dodaj napis z nazwą kamery
-        cv2.putText(frame, f"{self.name.upper()}", (10, 30), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
-        
-        # Dodaj timestamp
-        timestamp = time.strftime("%Y-%m-%d %H:%M:%S")
-        cv2.putText(frame, timestamp, (10, frame.shape[0] - 10), 
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
-        
-        return frame
-    
-    def release(self):
-        """Zwalnia zasoby kamery"""
-        if self.camera:
-            self.camera.release()
-            self.is_running = False
-            print(f"[OK] Kamera {self.name} zwolniona")
-
-
-def generate_frames(camera_type):
+def send_command(cmd: str) -> str:
     """
-    Generator ramek dla Flask Response
-    camera_type: 'thermal' lub 'digital'
+    Wysyła komendę do servo_daemon przez Unix socket.
+    Zwraca odpowiedź daemona lub 'err:...' przy problemie z połączeniem.
     """
-    camera_stream = cameras.get(camera_type)
-    
-    if not camera_stream or not camera_stream.is_running:
-        # Zwróć pustą ramkę jeśli kamera nie działa
-        blank_frame = create_blank_frame(f"Kamera {camera_type} niedostępna")
-        _, buffer = cv2.imencode('.jpg', blank_frame)
-        frame_bytes = buffer.tobytes()
-        while True:
-            yield (b'--frame\r\n'
-                   b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-            time.sleep(0.1)
-        return
-    
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(SOCKET_PATH)
+            s.sendall(cmd.encode())
+            return s.recv(128).decode().strip()
+    except FileNotFoundError:
+        return "err:daemon_not_running"
+    except socket.timeout:
+        return "err:timeout"
+    except Exception as e:
+        return f"err:{e}"
+
+# ─────────────────────────────────────────────
+#  Inicjalizacja kamer
+# ─────────────────────────────────────────────
+
+# Kamera CSI
+print("[INIT] Inicjalizacja kamery CSI...")
+picam = Picamera2()
+config = picam.create_video_configuration(main={"size": (640, 480)})
+picam.configure(config)
+
+class StreamingOutput(io.BufferedIOBase):
+    def __init__(self):
+        self.frame = None
+        self.condition = threading.Condition()
+
+    def write(self, buf):
+        with self.condition:
+            self.frame = buf
+            self.condition.notify_all()
+
+output_csi = StreamingOutput()
+picam.start_recording(JpegEncoder(), FileOutput(output_csi))
+print("[OK] Kamera CSI gotowa")
+
+# Kamera USB (termowizyjna)
+print(f"[INIT] Inicjalizacja kamery USB (grabber ID: {GRABBER_CAMERA_ID})...")
+cap_usb = cv2.VideoCapture(GRABBER_CAMERA_ID)
+if cap_usb.isOpened():
+    cap_usb.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+    cap_usb.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+    print("[OK] Kamera USB gotowa")
+else:
+    print("[WARNING] Kamera USB niedostępna")
+
+# ─────────────────────────────────────────────
+#  Generatory strumieni
+# ─────────────────────────────────────────────
+
+def generate_csi():
     while True:
-        with camera_locks[camera_type]:
-            frame = camera_stream.get_frame()
-        
-        if frame is None:
-            # Jeśli nie udało się pobrać ramki, wyślij pustą
-            blank_frame = create_blank_frame(f"Brak obrazu z kamery {camera_type}")
-            _, buffer = cv2.imencode('.jpg', blank_frame)
-        else:
-            # Kompresja do JPEG
-            _, buffer = cv2.imencode('.jpg', frame, 
-                                    [cv2.IMWRITE_JPEG_QUALITY, 85])
-        
-        frame_bytes = buffer.tobytes()
-        
-        # Zwróć ramkę w formacie MJPEG
+        with output_csi.condition:
+            output_csi.condition.wait()
+            frame = output_csi.frame
         yield (b'--frame\r\n'
-               b'Content-Type: image/jpeg\r\n\r\n' + frame_bytes + b'\r\n')
-        
-        # Małe opóźnienie aby nie przeciążać CPU
-        time.sleep(0.03)  # ~30 FPS
+               b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
+def generate_usb():
+    while True:
+        ret, frame = cap_usb.read()
+        if not ret:
+            frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            cv2.putText(frame, "Kamera niedostepna", (150, 240),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+        yield (b'--frame\r\n'
+               b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+        time.sleep(0.03)
 
-def create_blank_frame(text):
-    """Tworzy pustą czarną ramkę z tekstem"""
-    frame = np.zeros((480, 640, 3), dtype=np.uint8)
-    cv2.putText(frame, text, (50, 240), 
-                cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
-    return frame
-
-
-# Import numpy dla blank frame
-import numpy as np
-
-
-# ============= ROUTING =============
+# ─────────────────────────────────────────────
+#  Routing — kamery
+# ─────────────────────────────────────────────
 
 @app.route('/')
 @auth.login_required
 def index():
-    """Strona główna z interfejsem - wymaga logowania"""
     return render_template('index.html')
 
-
-@app.route('/video_feed/<camera_type>')
+@app.route('/video_feed/digital')
 @auth.login_required
-def video_feed(camera_type):
-    """
-    Endpoint streamujący wideo - wymaga logowania
-    camera_type: 'thermal' lub 'digital'
-    """
-    if camera_type not in ['thermal', 'digital']:
-        return "Invalid camera type", 400
-    
-    return Response(generate_frames(camera_type),
+def video_feed_digital():
+    return Response(generate_csi(),
                     mimetype='multipart/x-mixed-replace; boundary=frame')
 
-
-@app.route('/rotate/<camera_type>/<direction>')
+@app.route('/video_feed/thermal')
 @auth.login_required
-def rotate(camera_type, direction):
+def video_feed_thermal():
+    return Response(generate_usb(),
+                    mimetype='multipart/x-mixed-replace; boundary=frame')
+
+# ─────────────────────────────────────────────
+#  Routing — serwa
+# ─────────────────────────────────────────────
+
+VALID_DIRS = {'w', 'a', 's', 'd'}
+
+@app.route('/servo/start', methods=['POST'])
+@auth.login_required
+def servo_start():
     """
-    Obrót kamery - wymaga logowania
-    camera_type: 'thermal' lub 'digital'
-    direction: 'left', 'right', 'up', 'down'
+    Rozpoczyna ciągły ruch serwa w podanym kierunku.
+    Body: { "dir": "w" | "a" | "s" | "d" }
+    Wywołaj przy mousedown / touchstart.
     """
-    if camera_type not in ['thermal', 'digital']:
-        return jsonify({'error': 'Invalid camera type'}), 400
-    
-    if direction not in ['left', 'right', 'up', 'down']:
-        return jsonify({'error': 'Invalid direction'}), 400
-    
-    # Pobierz aktualną pozycję
-    current_pos = camera_positions[camera_type]
-    
-    # Oblicz nową pozycję (krok 10 stopni)
-    step = 10
-    if direction == 'left':
-        new_pos = max(0, current_pos - step)
-    elif direction == 'right':
-        new_pos = min(180, current_pos + step)
-    elif direction == 'up':
-        new_pos = max(0, current_pos - step)
-    elif direction == 'down':
-        new_pos = min(180, current_pos + step)
-    
-    # Zapisz nową pozycję
-    camera_positions[camera_type] = new_pos
-    
-    # TODO: Tutaj dodaj kod do sterowania serwami/silnikami
-    # Przykład: sterowanie przez GPIO na Raspberry Pi
-    # set_servo_angle(camera_type, new_pos)
-    
-    print(f"[ROTATE] {camera_type} -> {direction} (pozycja: {new_pos}°)")
-    
-    return jsonify({
-        'status': 'ok',
-        'camera': camera_type,
-        'direction': direction,
-        'position': new_pos
-    })
+    data = request.get_json(silent=True) or {}
+    direction = data.get('dir', '')
 
+    if direction not in VALID_DIRS:
+        return jsonify({'status': 'error', 'message': 'Nieprawidłowy kierunek'}), 400
 
-@app.route('/center/<camera_type>')
+    result = send_command(f'start:{direction}')
+    ok = result == 'ok'
+    return jsonify({'status': 'ok' if ok else 'error', 'message': result}), 200 if ok else 503
+
+@app.route('/servo/stop', methods=['POST'])
 @auth.login_required
-def center_camera(camera_type):
-    """Wycentruj kamerę (pozycja 90°) - wymaga logowania"""
-    if camera_type not in ['thermal', 'digital']:
-        return jsonify({'error': 'Invalid camera type'}), 400
-    
-    camera_positions[camera_type] = 90
-    
-    # TODO: Sterowanie serwem
-    # set_servo_angle(camera_type, 90)
-    
-    print(f"[CENTER] {camera_type} wycentrowana")
-    
-    return jsonify({
-        'status': 'ok',
-        'camera': camera_type,
-        'position': 90
-    })
+def servo_stop():
+    """
+    Zatrzymuje ruch serwa.
+    Wywołaj przy mouseup / mouseleave / touchend.
+    """
+    result = send_command('stop')
+    ok = result == 'ok'
+    return jsonify({'status': 'ok' if ok else 'error', 'message': result}), 200 if ok else 503
 
-
-@app.route('/status')
+@app.route('/servo/center', methods=['POST'])
 @auth.login_required
-def status():
-    """Status systemu - wymaga logowania"""
-    return jsonify({
-        'cameras': {
-            'thermal': {
-                'active': cameras['thermal'].is_running if cameras['thermal'] else False,
-                'position': camera_positions['thermal']
-            },
-            'digital': {
-                'active': cameras['digital'].is_running if cameras['digital'] else False,
-                'position': camera_positions['digital']
-            }
-        }
-    })
+def servo_center():
+    """Ustawia serwa w pozycji 0,0."""
+    result = send_command('center')
+    ok = result == 'ok'
+    return jsonify({'status': 'ok' if ok else 'error', 'message': result}), 200 if ok else 503
 
+@app.route('/servo/prezentacja', methods=['POST'])
+@auth.login_required
+def servo_prezentacja():
+    """
+    Uruchamia sekwencję prezentacji.
+    Daemon odpali ją w tle — w tym czasie przyciski ruchu są zablokowane.
+    """
+    result = send_command('prezentacja')
+    if result == 'ok':
+        return jsonify({'status': 'ok'})
+    if result == 'busy':
+        return jsonify({'status': 'busy', 'message': 'Prezentacja już trwa'}), 409
+    return jsonify({'status': 'error', 'message': result}), 503
 
-# ============= INICJALIZACJA =============
+@app.route('/servo/status', methods=['GET'])
+@auth.login_required
+def servo_status():
+    """
+    Zwraca aktualną pozycję serw i stan daemona.
+    Odpowiedź daemona: "x:12.5 y:-5.0 busy:0"
+    """
+    result = send_command('status')
+    if result.startswith('err:'):
+        return jsonify({'status': 'error', 'message': result}), 503
 
-def initialize_cameras():
-    """Inicjalizuje wszystkie kamery przy starcie"""
-    print("\n=== Inicjalizacja Systemu Kamer ===\n")
-    
-    # Inicjalizacja kamery termowizyjnej
-    cameras['thermal'] = CameraStream(CAMERA_THERMAL_ID, 'Thermal')
-    cameras['thermal'].initialize()
-    
-    # Inicjalizacja kamery cyfrowej
-    cameras['digital'] = CameraStream(CAMERA_DIGITAL_ID, 'Digital')
-    cameras['digital'].initialize()
-    
-    print("\n=== Inicjalizacja zakończona ===\n")
+    # Parsowanie odpowiedzi "x:12.5 y:-5.0 busy:0"
+    try:
+        parts = dict(p.split(':') for p in result.split())
+        return jsonify({
+            'status': 'ok',
+            'x':    float(parts['x']),
+            'y':    float(parts['y']),
+            'busy': parts['busy'] == '1',
+        })
+    except Exception:
+        return jsonify({'status': 'error', 'message': f'Zły format odpowiedzi: {result}'}), 500
 
-
-def cleanup():
-    """Sprzątanie przy zamykaniu aplikacji"""
-    print("\n=== Zamykanie systemu ===\n")
-    for camera in cameras.values():
-        if camera:
-            camera.release()
-    cv2.destroyAllWindows()
-
-
-# ============= MAIN =============
+# ─────────────────────────────────────────────
+#  Main
+# ─────────────────────────────────────────────
 
 if __name__ == '__main__':
     try:
-        # Inicjalizuj kamery
-        initialize_cameras()
-        
-        # Uruchom serwer Flask
-        print("\n🚀 Serwer uruchomiony!")
-        print("📷 Otwórz przeglądarkę i wejdź na:")
-        print("   http://localhost:5000")
-        print("   lub")
-        print("   http://192.168.1.X:5000 (z innego urządzenia)\n")
-        
-        app.run(host='0.0.0.0', port=5000, debug=True, threaded=True)
-        
+        print("\n" + "=" * 50)
+        print("System kamer uruchomiony")
+        print("URL:   http://172.20.10.11:5000")
+        print("Login: admin | Hasło: admin123")
+        print("Serwa: servo_daemon przez", SOCKET_PATH)
+        print("=" * 50 + "\n")
+
+        app.run(host='0.0.0.0', port=5000, debug=False, threaded=True)
+
     except KeyboardInterrupt:
-        print("\n\n⚠️  Przerwano przez użytkownika (Ctrl+C)")
+        print("\nZatrzymano")
     finally:
-        cleanup()
+        picam.stop_recording()
+        picam.close()
+        cap_usb.release()
