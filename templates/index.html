@@ -62,7 +62,7 @@
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 12px 24px;
+    padding: 8px 16px;
     border-bottom: 1px solid var(--border);
     background: var(--surface);
     flex-shrink: 0;
@@ -111,6 +111,7 @@
     grid-template-rows: 1fr;
     gap: 0;
     overflow: hidden;
+    height: 100vh;
   }
 
   /* ── Sekcja kamer ── */
@@ -120,6 +121,8 @@
     gap: 1px;
     background: var(--border);
     overflow: hidden;
+    height: 100%;
+    max-height: calc(100vh - 42px);
   }
 
   .cam-block {
@@ -450,13 +453,13 @@
     <div class="cam-block">
       <div class="cam-offline">ŁADOWANIE…</div>
       <img id="cam-digital" src="/video_feed/digital" alt="Kamera cyfrowa"
-           onload="this.classList.add('loaded')">
+           onload="this.classList.add('loaded'); this.previousElementSibling.style.display='none';">
       <div class="cam-label">CAM·1 &nbsp;CYFROWA</div>
     </div>
     <div class="cam-block">
       <div class="cam-offline">ŁADOWANIE…</div>
       <img id="cam-thermal" src="/video_feed/thermal" alt="Kamera termowizyjna"
-           onload="this.classList.add('loaded')">
+           onload="this.classList.add('loaded'); this.previousElementSibling.style.display='none';">
       <div class="cam-label">CAM·2 &nbsp;TERMOWIZYJNA</div>
     </div>
   </div>
