@@ -63,41 +63,66 @@ def send_command(cmd: str) -> str:
 #  Inicjalizacja kamer
 # ─────────────────────────────────────────────
 
+# Flagi dostępności kamer
+csi_available = False
+usb_available = False
+
 # Kamera CSI
 print("[INIT] Inicjalizacja kamery CSI...")
-picam = Picamera2()
-config = picam.create_video_configuration(main={"size": (640, 480)})
-picam.configure(config)
+try:
+    picam = Picamera2()
+    config = picam.create_video_configuration(main={"size": (640, 480)})
+    picam.configure(config)
 
-class StreamingOutput(io.BufferedIOBase):
-    def __init__(self):
-        self.frame = None
-        self.condition = threading.Condition()
+    class StreamingOutput(io.BufferedIOBase):
+        def __init__(self):
+            self.frame = None
+            self.condition = threading.Condition()
 
-    def write(self, buf):
-        with self.condition:
-            self.frame = buf
-            self.condition.notify_all()
+        def write(self, buf):
+            with self.condition:
+                self.frame = buf
+                self.condition.notify_all()
 
-output_csi = StreamingOutput()
-picam.start_recording(JpegEncoder(), FileOutput(output_csi))
-print("[OK] Kamera CSI gotowa")
+    output_csi = StreamingOutput()
+    picam.start_recording(JpegEncoder(), FileOutput(output_csi))
+    csi_available = True
+    print("[OK] Kamera CSI gotowa")
+except Exception as e:
+    print(f"[WARNING] Kamera CSI niedostępna: {e}")
+    picam = None
+    output_csi = None
 
 # Kamera USB (termowizyjna)
 print(f"[INIT] Inicjalizacja kamery USB (grabber ID: {GRABBER_CAMERA_ID})...")
-cap_usb = cv2.VideoCapture(GRABBER_CAMERA_ID)
-if cap_usb.isOpened():
-    cap_usb.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
-    cap_usb.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-    print("[OK] Kamera USB gotowa")
-else:
-    print("[WARNING] Kamera USB niedostępna")
+try:
+    cap_usb = cv2.VideoCapture(GRABBER_CAMERA_ID)
+    if cap_usb.isOpened():
+        cap_usb.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap_usb.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        usb_available = True
+        print("[OK] Kamera USB gotowa")
+    else:
+        print("[WARNING] Kamera USB niedostępna")
+        cap_usb = None
+except Exception as e:
+    print(f"[WARNING] Kamera USB niedostępna: {e}")
+    cap_usb = None
 
 # ─────────────────────────────────────────────
 #  Generatory strumieni
 # ─────────────────────────────────────────────
 
 def generate_csi():
+    if not csi_available or output_csi is None:
+        while True:
+            frame = np.zeros((480, 640, 3), dtype=np.uint8)
+            cv2.putText(frame, "Kamera niedostepna", (150, 240),
+                        cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+            _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
+            yield (b'--frame\r\n'
+                   b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
+            time.sleep(1)
     while True:
         with output_csi.condition:
             output_csi.condition.wait()
@@ -106,12 +131,21 @@ def generate_csi():
                b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
 def generate_usb():
+    offline_frame = None
+    if usb_available and cap_usb is not None:
+        _, offline_frame = cap_usb.read()
+    if offline_frame is None:
+        offline_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+        cv2.putText(offline_frame, "Kamera niedostepna", (150, 240),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+
     while True:
-        ret, frame = cap_usb.read()
-        if not ret:
-            frame = np.zeros((480, 640, 3), dtype=np.uint8)
-            cv2.putText(frame, "Kamera niedostepna", (150, 240),
-                        cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        if usb_available and cap_usb is not None:
+            ret, frame = cap_usb.read()
+            if not ret:
+                frame = offline_frame.copy()
+        else:
+            frame = offline_frame.copy()
         _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
@@ -218,6 +252,30 @@ def servo_status():
     except Exception:
         return jsonify({'status': 'error', 'message': f'Zły format odpowiedzi: {result}'}), 500
 
+@app.route('/servo/config', methods=['POST'])
+@auth.login_required
+def servo_config():
+    """
+    Ustawia parametry serwa.
+    Body: { "step": float, "speed": int }
+    """
+    data = request.get_json(silent=True) or {}
+    step = data.get('step')
+    speed = data.get('speed')
+
+    results = []
+    if step is not None:
+        results.append(f'set_step:{step}')
+    if speed is not None:
+        results.append(f'set_speed:{speed}')
+
+    for cmd in results:
+        result = send_command(cmd)
+        if not result.startswith('ok'):
+            return jsonify({'status': 'error', 'message': result}), 503
+
+    return jsonify({'status': 'ok'})
+
 # ─────────────────────────────────────────────
 #  Main
 # ─────────────────────────────────────────────
@@ -236,6 +294,8 @@ if __name__ == '__main__':
     except KeyboardInterrupt:
         print("\nZatrzymano")
     finally:
-        picam.stop_recording()
-        picam.close()
-        cap_usb.release()
+        if picam is not None:
+            picam.stop_recording()
+            picam.close()
+        if cap_usb is not None:
+            cap_usb.release()

@@ -21,9 +21,7 @@
 #define SERIAL_BAUD     115200
 #define ID_X            2
 #define ID_Y            1
-#define KROK            5.0f
 #define MOVE_INTERVAL   50          // ms między krokami przy trzymaniu przycisku
-#define SERVO_SPEED     1500        // prędkość serw przy normalnym ruchu
 #define SERVO_SPEED_FAST 800        // prędkość serw przy prezentacji
 
 // ─────────────────────────────────────────────
@@ -34,6 +32,10 @@ SCSCL sc;
 float posX = 0.0f;
 float posY = 0.0f;
 std::mutex pos_mutex;
+
+// Konfigurowalne parametry (domyślne wartości)
+std::atomic<float> servo_step{5.0f};   // KROK - krok przesunięcia
+std::atomic<int>   servo_speed{1500};  // prędkość serw przy normalnym ruchu
 
 // '\0' = stój, 'w'/'s'/'a'/'d' = kierunek
 std::atomic<char>  current_dir{'\0'};
@@ -86,15 +88,17 @@ void moveLoop() {
 
         if (dir != '\0' && !busy) {
             std::lock_guard<std::mutex> lock(pos_mutex);
+            float step = servo_step.load();
+            int speed = servo_speed.load();
 
             switch (dir) {
-                case 'w': posY += KROK; break;
-                case 's': posY -= KROK; break;
-                case 'a': posX -= KROK; break;
-                case 'd': posX += KROK; break;
+                case 'w': posY += step; break;
+                case 's': posY -= step; break;
+                case 'a': posX -= step; break;
+                case 'd': posX += step; break;
             }
             applyLimits();
-            flushServos(SERVO_SPEED);
+            flushServos(speed);
         }
 
         usleep(MOVE_INTERVAL * 1000);
@@ -162,7 +166,7 @@ std::string handleCommand(const std::string& cmd) {
         if (!busy) {
             std::lock_guard<std::mutex> lock(pos_mutex);
             posX = 0; posY = 0;
-            flushServos(SERVO_SPEED);
+            flushServos(servo_speed.load());
         }
         return "ok";
     }
@@ -183,6 +187,36 @@ std::string handleCommand(const std::string& cmd) {
         return std::string(buf);
     }
 
+    // set_step:X - ustawienie kroku serwa
+    if (cmd.substr(0, 9) == "set_step:") {
+        try {
+            float value = std::stof(cmd.substr(9));
+            if (value < 0.1f || value > 50.0f) {
+                return "err:step_out_of_range";
+            }
+            servo_step = value;
+            printf("[CONFIG] KROK ustawiony na %.2f\n", value);
+            return "ok";
+        } catch (...) {
+            return "err:invalid_step_value";
+        }
+    }
+
+    // set_speed:X - ustawienie prędkości serwa
+    if (cmd.substr(0, 10) == "set_speed:") {
+        try {
+            int value = std::stoi(cmd.substr(10));
+            if (value < 100 || value > 3000) {
+                return "err:speed_out_of_range";
+            }
+            servo_speed = value;
+            printf("[CONFIG] Prędkość ustawiona na %d\n", value);
+            return "ok";
+        } catch (...) {
+            return "err:invalid_speed_value";
+        }
+    }
+
     return "err:unknown_cmd";
 }
 
@@ -200,7 +234,7 @@ int main() {
     // Wyjedź do centrum
     {
         std::lock_guard<std::mutex> lock(pos_mutex);
-        flushServos(SERVO_SPEED);
+        flushServos(servo_speed.load());
     }
 
     // Uruchom wątek ciągłego ruchu
