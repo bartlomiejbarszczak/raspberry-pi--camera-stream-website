@@ -16,6 +16,7 @@ import threading
 import time
 import socket
 import numpy as np
+from ultralytics import YOLO
 
 app = Flask(__name__)
 auth = HTTPBasicAuth()
@@ -25,7 +26,7 @@ auth = HTTPBasicAuth()
 # ─────────────────────────────────────────────
 
 SOCKET_PATH     = "/tmp/servo.sock"
-GRABBER_CAMERA_ID = 1   # sprawdź: v4l2-ctl --list-devices
+GRABBER_CAMERA_ID = 0   # sprawdź: v4l2-ctl --list-devices
 
 users = {
     "admin": generate_password_hash("admin123"),
@@ -40,7 +41,6 @@ def verify_password(username, password):
 # ─────────────────────────────────────────────
 #  Komunikacja z servo_daemon
 # ─────────────────────────────────────────────
-
 def send_command(cmd: str) -> str:
     """
     Wysyła komendę do servo_daemon przez Unix socket.
@@ -62,8 +62,6 @@ def send_command(cmd: str) -> str:
 # ─────────────────────────────────────────────
 #  Inicjalizacja kamer
 # ─────────────────────────────────────────────
-
-# Flagi dostępności kamer
 csi_available = False
 usb_available = False
 
@@ -109,10 +107,25 @@ except Exception as e:
     print(f"[WARNING] Kamera USB niedostępna: {e}")
     cap_usb = None
 
+
+def preprocess_thermal_frame(frame: np.ndarray) -> np.ndarray:
+    """
+    Replicates option-B dataset conversion:
+    BGR input -> grayscale -> INFERNO colormap (BGR output, 3ch).
+    """
+    if frame.ndim == 3 and frame.shape[2] == 3:
+        gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+    elif frame.ndim == 2:
+        gray = frame
+    else:
+        raise ValueError(f"Unexpected frame shape: {frame.shape}")
+
+    colored = cv2.applyColorMap(gray, cv2.COLORMAP_INFERNO)
+    return colored
+
 # ─────────────────────────────────────────────
 #  Generatory strumieni
 # ─────────────────────────────────────────────
-
 def generate_csi():
     if not csi_available or output_csi is None:
         while True:
@@ -131,21 +144,29 @@ def generate_csi():
                b'Content-Type: image/jpeg\r\n\r\n' + frame + b'\r\n')
 
 def generate_usb():
-    offline_frame = None
+    model = YOLO("models/thermal_human_detector_yolo26s.onnx")
+
+    offline_frame = np.zeros((480, 640, 3), dtype=np.uint8)
+    cv2.putText(offline_frame, "Kamera niedostepna", (150, 240),
+                cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+
     if usb_available and cap_usb is not None:
-        _, offline_frame = cap_usb.read()
-    if offline_frame is None:
-        offline_frame = np.zeros((480, 640, 3), dtype=np.uint8)
-        cv2.putText(offline_frame, "Kamera niedostepna", (150, 240),
-                    cv2.FONT_HERSHEY_SIMPLEX, 1, (255, 255, 255), 2)
+        ret, f = cap_usb.read()
+        if ret and f is not None:
+            offline_frame = preprocess_thermal_frame(f)
 
     while True:
         if usb_available and cap_usb is not None:
             ret, frame = cap_usb.read()
-            if not ret:
+            if ret and frame is not None:
+                frame = preprocess_thermal_frame(frame)  # ← replicate dataset B
+                results = model(frame)
+                frame = results[0].plot()
+            else:
                 frame = offline_frame.copy()
         else:
             frame = offline_frame.copy()
+
         _, buffer = cv2.imencode('.jpg', frame, [cv2.IMWRITE_JPEG_QUALITY, 85])
         yield (b'--frame\r\n'
                b'Content-Type: image/jpeg\r\n\r\n' + buffer.tobytes() + b'\r\n')
@@ -154,7 +175,6 @@ def generate_usb():
 # ─────────────────────────────────────────────
 #  Routing — kamery
 # ─────────────────────────────────────────────
-
 @app.route('/')
 @auth.login_required
 def index():
@@ -175,7 +195,6 @@ def video_feed_thermal():
 # ─────────────────────────────────────────────
 #  Routing — serwa
 # ─────────────────────────────────────────────
-
 VALID_DIRS = {'w', 'a', 's', 'd'}
 
 @app.route('/servo/start', methods=['POST'])
@@ -279,7 +298,6 @@ def servo_config():
 # ─────────────────────────────────────────────
 #  Main
 # ─────────────────────────────────────────────
-
 if __name__ == '__main__':
     try:
         print("\n" + "=" * 50)
